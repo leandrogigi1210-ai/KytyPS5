@@ -27,6 +27,9 @@ namespace Libs::Graphics::ShaderRecompiler {
 
 namespace {
 
+// A linked callee is a leaf body; this caps how far an unterminated one is decoded.
+constexpr uint32_t MaxCalleeInstructions = 4096u;
+
 // Encodings for the synthesized table-call dispatcher (GFX10 SOPP / SOPC).
 constexpr uint32_t SoppBranch      = 0x02u;
 constexpr uint32_t SoppCbranchScc1 = 0x05u;
@@ -545,11 +548,31 @@ const Decoder::Program& RefreshShaderSource(ShaderSource& source, const IR::SrtR
 			inst.pc = index * sizeof(uint32_t);
 			if (Decoder::IsDirectBranch(inst.opcode)) inst.branch_target += inst.pc;
 			index += inst.word_count;
-			EXIT_NOT_IMPLEMENTED(inst.opcode == Decoder::Opcode::S_SWAPPC_B64 ||
-			                     inst.opcode == Decoder::Opcode::S_GETPC_B64 ||
-			                     inst.opcode == Decoder::Opcode::S_ENDPGM);
+			// A callee that calls on, or reads its own pc, needs more than leaf expansion.
+			// Skipping the dispatch leaves rendering incomplete; a hard stop ends the title.
+			if (inst.opcode == Decoder::Opcode::S_SWAPPC_B64 ||
+			    inst.opcode == Decoder::Opcode::S_GETPC_B64) {
+				LOGF("shader call at pc 0x%08x targets a non-leaf callee at 0x%016llx "
+				     "(opcode %u at +0x%04x); skipping the dispatch\n",
+				     call.pc, static_cast<unsigned long long>(address),
+				     static_cast<uint32_t>(inst.opcode), inst.pc);
+				functions.erase(entry);
+				return nullptr;
+			}
 			function.push_back(inst);
-			if (inst.opcode == Decoder::Opcode::S_SETPC_B64) break;
+			// A callee may end the wave instead of returning. It is inlined as it stands, so the
+			// code after the call site becomes unreachable, which is what hardware does too.
+			if (inst.opcode == Decoder::Opcode::S_ENDPGM ||
+			    inst.opcode == Decoder::Opcode::S_SETPC_B64)
+				break;
+			// A callee that neither returns nor ends must not be decoded past its own body.
+			if (function.size() > MaxCalleeInstructions) {
+				LOGF("shader call at pc 0x%08x targets a callee at 0x%016llx with no return "
+				     "within %u instructions; skipping the dispatch\n",
+				     call.pc, static_cast<unsigned long long>(address), MaxCalleeInstructions);
+				functions.erase(entry);
+				return nullptr;
+			}
 		}
 		return &function;
 	};
