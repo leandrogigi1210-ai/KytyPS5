@@ -548,14 +548,13 @@ const Decoder::Program& RefreshShaderSource(ShaderSource& source, const IR::SrtR
 			inst.pc = index * sizeof(uint32_t);
 			if (Decoder::IsDirectBranch(inst.opcode)) inst.branch_target += inst.pc;
 			index += inst.word_count;
-			// A callee that calls on, or reads its own pc, needs more than leaf expansion.
+			// A callee that calls on needs more than leaf expansion; one that only reads its
+			// own pc is fine, because append_body records the guest address it must yield.
 			// Skipping the dispatch leaves rendering incomplete; a hard stop ends the title.
-			if (inst.opcode == Decoder::Opcode::S_SWAPPC_B64 ||
-			    inst.opcode == Decoder::Opcode::S_GETPC_B64) {
-				LOGF("shader call at pc 0x%08x targets a non-leaf callee at 0x%016llx "
-				     "(opcode %u at +0x%04x); skipping the dispatch\n",
-				     call.pc, static_cast<unsigned long long>(address),
-				     static_cast<uint32_t>(inst.opcode), inst.pc);
+			if (inst.opcode == Decoder::Opcode::S_SWAPPC_B64) {
+				LOGF("shader call at pc 0x%08x targets a callee at 0x%016llx that calls on "
+				     "(at +0x%04x); skipping the dispatch\n",
+				     call.pc, static_cast<unsigned long long>(address), inst.pc);
 				functions.erase(entry);
 				return nullptr;
 			}
@@ -608,6 +607,10 @@ const Decoder::Program& RefreshShaderSource(ShaderSource& source, const IR::SrtR
 				EXIT_IF(inst.branch_target >= function_size);
 				inst.branch_target += function_pc;
 			}
+			// The leaf runs at a synthetic pc here, so a pc read of its own would yield the
+			// caller's shader base plus that offset. Record the guest address instead.
+			if (inst.opcode == Decoder::Opcode::S_GETPC_B64)
+				inst.absolute_pc = address + inst.pc + sizeof(uint32_t);
 			inst.pc += function_pc;
 			linked.decoded.instructions.push_back(std::move(inst));
 		}

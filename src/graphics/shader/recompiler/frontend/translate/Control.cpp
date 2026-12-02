@@ -201,9 +201,6 @@ void Translator::S_INST_PREFETCH() {
 }
 
 void Translator::S_GETPC_B64(const Decoder::Instruction& inst) {
-	const auto base    = IR::U64(ir.Emit(IR::ValueOpcode::GetShaderBase));
-	const auto address = IR::U64(
-	    ir.Emit(IR::ValueOpcode::IAdd64, {base, IR::Value(static_cast<uint64_t>(inst.pc) + 4u)}));
 	if (inst.dst.kind == Decoder::OperandKind::Null) {
 		return;
 	}
@@ -226,6 +223,16 @@ void Translator::S_GETPC_B64(const Decoder::Instruction& inst) {
 		default:
 			EXIT("S_GETPC_B64 destination does not name a valid scalar pair at pc 0x%08x", inst.pc);
 	}
+	// A leaf inlined by call linking sits at a synthetic pc; linking recorded the guest
+	// address it must yield, so emit that constant rather than this shader's base.
+	if (inst.absolute_pc != 0u) {
+		WriteOperand(inst.dst, IR::U32(IR::Value(static_cast<uint32_t>(inst.absolute_pc))));
+		WriteOperand(high, IR::U32(IR::Value(static_cast<uint32_t>(inst.absolute_pc >> 32u))));
+		return;
+	}
+	const auto base    = IR::U64(ir.Emit(IR::ValueOpcode::GetShaderBase));
+	const auto address = IR::U64(
+	    ir.Emit(IR::ValueOpcode::IAdd64, {base, IR::Value(static_cast<uint64_t>(inst.pc) + 4u)}));
 	const auto words = ExtractU64(address);
 	WriteOperand(inst.dst, words[0]);
 	WriteOperand(high, words[1]);

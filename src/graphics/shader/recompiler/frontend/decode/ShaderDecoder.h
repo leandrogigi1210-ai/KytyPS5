@@ -850,6 +850,9 @@ struct Operand {
 
 struct Instruction {
 	uint32_t       pc                          = 0;
+	// Nonzero on an S_GETPC_B64 inside a leaf inlined by shader call linking: the guest
+	// address it must yield, since its pc in the linked program is synthetic.
+	uint64_t       absolute_pc                 = 0;
 	uint32_t       word_count                  = 1;
 	uint32_t       raw[MaxInstructionRawWords] = {};
 	Family         family                      = Family::Unknown;
