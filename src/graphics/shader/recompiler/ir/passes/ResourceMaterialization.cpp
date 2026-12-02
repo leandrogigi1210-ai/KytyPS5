@@ -334,6 +334,10 @@ bool ResolveSelectorKeys(const ResourcePlan& program, const DescriptorSource::In
                          const DescriptorValue& material_value, const SrtRuntime& runtime,
                          std::vector<uint32_t>& keys) {
 	const auto* selector = &*indirect.selector;
+	// Names this function's silent bail-outs, the same way MaterializeIndirectDescriptor does.
+	const auto skeys = [&](int site) {
+		return SpecializationFail(fmt::format("selector keys bail={}", site));
+	};
 	keys.clear();
 	const auto read_selector = [&](uint64_t base, uint64_t size, uint64_t offset,
 	                               std::span<uint32_t> words) {
@@ -347,7 +351,7 @@ bool ResolveSelectorKeys(const ResourcePlan& program, const DescriptorSource::In
 		if (step == 4u) {
 			return read_selector(base, size, first, keys);
 		}
-		if (step < 4u) return false;
+		if (step < 4u) return skeys(1);
 		for (uint64_t copied = 0; copied < count;) {
 			const auto offset = first + copied * step;
 			// Scalar reads align each strided offset independently.
@@ -358,7 +362,7 @@ bool ResolveSelectorKeys(const ResourcePlan& program, const DescriptorSource::In
 			const auto batch = std::span(keys).subspan(count);
 			if (!read_selector(base, size, offset, batch)) {
 				keys.resize(count);
-				return false;
+				return skeys(2);
 			}
 			for (uint64_t index = 0; index < length; ++index)
 				keys[copied + index] = batch[(bias + index * step) / 4u];
@@ -374,7 +378,7 @@ bool ResolveSelectorKeys(const ResourcePlan& program, const DescriptorSource::In
 		for (; ranks != 0u; ranks &= ranks - 1u) {
 			const auto offset = first + std::countr_zero(ranks) * step;
 			uint32_t key = 0;
-			if (offset > UINT32_MAX || !read_selector(base, size, offset, {&key, 1})) return false;
+			if (offset > UINT32_MAX || !read_selector(base, size, offset, {&key, 1})) return skeys(3);
 			keys.push_back(key);
 		}
 		return true;
@@ -387,15 +391,15 @@ bool ResolveSelectorKeys(const ResourcePlan& program, const DescriptorSource::In
 		    !DecodeBufferDescriptor(count_value, counts) ||
 		    !DecodeBufferDescriptor(material_value, material) || selector->stride != 4u ||
 		    selector->offset != 0u || rows.stride == 0u || (rows.stride & 3u) != 0u ||
-		    counts.GetSize() / 4u > MaxIndirectDescriptorProbes) return false;
+		    counts.GetSize() / 4u > MaxIndirectDescriptorProbes) return skeys(4);
 		std::vector<uint32_t> lengths(counts.GetSize() / 4u);
-		if (!ReadScalarTable(counts.Base48(), counts.GetSize(), 0u, runtime, lengths)) return false;
+		if (!ReadScalarTable(counts.Base48(), counts.GetSize(), 0u, runtime, lengths)) return skeys(5);
 		uint32_t total = 0;
 		for (size_t row = 0; row < lengths.size(); ++row) {
 			const auto length = lengths[row];
 			if (length > MaxIndirectDescriptorProbes - total ||
 			    (length != 0u && uint64_t {row} * rows.stride + uint64_t {length} * 4u >
-			                         UINT32_MAX + 1ull)) return false;
+			                         UINT32_MAX + 1ull)) return skeys(6);
 			total += length;
 		}
 		keys.reserve(total);
@@ -416,7 +420,7 @@ bool ResolveSelectorKeys(const ResourcePlan& program, const DescriptorSource::In
 			// reader captures the entire fetched span for writable-alias rejection.
 			batch.resize(end - first);
 			if (!ReadScalarTable(material.Base48(), material.GetSize(), first * 4u, runtime, batch))
-				return false;
+				return skeys(7);
 			for (; row < next; ++row) {
 				if (lengths[row] == 0u) continue;
 				const auto begin = batch.begin() + (uint64_t {row} * rows.stride / 4u - first);
@@ -435,7 +439,7 @@ bool ResolveSelectorKeys(const ResourcePlan& program, const DescriptorSource::In
 		    selector->stride != masks.size_bytes() || selector->offset != 0u ||
 		    material.Type() != 0u || material.Stride() != selector->stride ||
 		    material.SwizzleEnabled() || material.AddTid() || material.OutOfBounds() != 0u ||
-		    (material.Base48() & 3u) != 0u) return false;
+		    (material.Base48() & 3u) != 0u) return skeys(8);
 		if (material.Format() != Prospero::BufferFormat::kInvalid) {
 			const auto words = material.GetSize() / sizeof(uint32_t);
 			// Bitmap storage can grow with resolution while its candidate domain stays at 32 keys
@@ -443,7 +447,7 @@ bool ResolveSelectorKeys(const ResourcePlan& program, const DescriptorSource::In
 			for (uint64_t first_word = 0; first_word < words; first_word += keys.size()) {
 				keys.resize(std::min<uint64_t>(words - first_word, MaxIndirectDescriptorProbes));
 				if (!ReadScalarTable(material.Base48(), material.GetSize(), first_word * 4u,
-				                     runtime, keys)) return false;
+				                     runtime, keys)) return skeys(9);
 				for (size_t word = 0; word < keys.size(); ++word) masks[word % masks.size()] |= keys[word];
 				if (std::ranges::all_of(masks, [](uint32_t mask) { return mask == UINT32_MAX; })) break;
 			}
@@ -458,13 +462,13 @@ bool ResolveSelectorKeys(const ResourcePlan& program, const DescriptorSource::In
 			}
 		}
 	} else if (!selector->byte_ranges.empty()) {
-		if (material_value.dword_count != 2u) return false;
+		if (material_value.dword_count != 2u) return skeys(10);
 		const auto base = (uint64_t {material_value.dwords[1]} << 32u) | material_value.dwords[0];
 		std::array<bool, 256> selected {};
 		for (const auto [offset, size]: selector->byte_ranges) {
-			if (size > MaxIndirectDescriptorProbes || ((offset | size) & 3u) != 0u) return false;
+			if (size > MaxIndirectDescriptorProbes || ((offset | size) & 3u) != 0u) return skeys(11);
 			keys.resize(size / 4u);
-			if (!ReadScalarTable(base, UINT64_MAX, offset, runtime, keys)) return false;
+			if (!ReadScalarTable(base, UINT64_MAX, offset, runtime, keys)) return skeys(12);
 			for (const auto word: keys)
 				for (uint32_t shift = 0; shift < 32u; shift += 8u)
 					selected[(word >> shift) & 255u] = true;
@@ -477,27 +481,27 @@ bool ResolveSelectorKeys(const ResourcePlan& program, const DescriptorSource::In
 		uint64_t             base = 0, size = UINT64_MAX;
 		uint32_t             first = 0, count = 0;
 		if (material_value.dword_count == 2u) {
-			if (selector->stride == 0u) return false;
+			if (selector->stride == 0u) return skeys(13);
 			base = (uint64_t {material_value.dwords[1]} << 32u) | material_value.dwords[0];
 		} else {
-			if (!DecodeBufferDescriptor(material_value, material)) return false;
+			if (!DecodeBufferDescriptor(material_value, material)) return skeys(14);
 			base = material.Base48();
 			size = material.GetSize();
 		}
 		if (!WalkedValue(program, indirect.selector_first, first) ||
 		    !EvaluateIndirectCount(program, indirect, runtime, count) || count > MaxIndirectDescriptorProbes)
-			return false;
+			return skeys(15);
 		// SMEM uses its instruction's byte stride; V# stride only supplies its bounds.
 		const auto step = selector->stride != 0u ? selector->stride : material.Stride();
 		if (selector->stride == 0u &&
 		    (material.Type() != 0u || material.SwizzleEnabled() || material.AddTid() ||
 		     material.OutOfBounds() != 0u || uint64_t {selector->offset} + 4u > step ||
-		     uint64_t {first} + count > material.NumRecords())) return false;
+		     uint64_t {first} + count > material.NumRecords())) return skeys(16);
 		const auto last = count != 0u ? uint64_t {first} + count - 1u : 0u;
-		if (last > UINT32_MAX) return false;
+		if (last > UINT32_MAX) return skeys(17);
 		// Out-of-bounds scalar reads return zero.
 		const auto end = count != 0u ? last * step + selector->offset + 4u : 0u;
-		if (end > uint64_t {UINT32_MAX} + 1u) return false;
+		if (end > uint64_t {UINT32_MAX} + 1u) return skeys(18);
 		const auto start = uint64_t {first} * step + selector->offset;
 		if (selector->ranks) {
 			// A scan selects the ranks some word of its mask's address class sets.
@@ -505,7 +509,7 @@ bool ResolveSelectorKeys(const ResourcePlan& program, const DescriptorSource::In
 			DescriptorValue mask_value;
 			ShaderBufferResource masks;
 			if (count > 32u || !WalkedDescriptor(program, mask.source, mask_value) ||
-			    !DecodeBufferDescriptor(mask_value, masks)) return false;
+			    !DecodeBufferDescriptor(mask_value, masks)) return skeys(19);
 			// Each chunk holds whole strides of the power-of-two class, or one of its words.
 			const auto words = mask.stride / 4u;
 			const auto chunk =
@@ -515,14 +519,14 @@ bool ResolveSelectorKeys(const ResourcePlan& program, const DescriptorSource::In
 			     at += uint64_t {std::max(chunk, words)} * 4u) {
 				keys.resize(std::min<uint64_t>((masks.GetSize() - at) / 4u, chunk));
 				if (!ReadScalarTable(masks.Base48(), masks.GetSize(), at, runtime, keys))
-					return false;
+					return skeys(20);
 				for (size_t word = 0; word < keys.size(); word += words) ranks |= keys[word];
 			}
 			keys.clear();
 			if (count < 32u) ranks &= (1u << count) - 1u;
-			if (!read_ranks(base, size, start, step, ranks)) return false;
+			if (!read_ranks(base, size, start, step, ranks)) return skeys(21);
 		} else if (!read_keys(base, size, start, step, count)) {
-			return false;
+			return skeys(22);
 		}
 	} else if (!indirect.selector_mask.IsEmpty()) {
 		uint32_t mask = 0;
@@ -530,30 +534,30 @@ bool ResolveSelectorKeys(const ResourcePlan& program, const DescriptorSource::In
 		if (material_value.dword_count != 2u ||
 		    !WalkedValue(program, indirect.selector_mask, mask) ||
 		    !EvaluateIndirectCount(program, indirect, runtime, count) || count == 0u || count > 32u) {
-			return false;
+			return skeys(23);
 		}
 		if (count < 32u) mask &= (1u << count) - 1u;
 		const auto material_base =
 		    (static_cast<uint64_t>(material_value.dwords[1]) << 32u) | material_value.dwords[0];
 		if (!read_ranks(material_base, UINT64_MAX, selector->offset, selector->stride, mask))
-			return false;
+			return skeys(24);
 	} else if (selector->stride == 0u) {
 		ShaderBufferResource material;
 		if (!DecodeBufferDescriptor(material_value, material) ||
-		    !CanReadIndexedSelector(material, selector->offset)) return false;
+		    !CanReadIndexedSelector(material, selector->offset)) return skeys(25);
 		const auto records = material.NumRecords();
 		if (material.Format() != Prospero::BufferFormat::kInvalid && records > selector->first_record &&
 		    selector->offset < material.Stride() &&
 		    !read_keys(material.Base48(), material.GetSize(),
 		               uint64_t {selector->first_record} * material.Stride() + selector->offset,
 		               uint64_t {selector->record_step} * material.Stride(),
-		               (records - selector->first_record - 1u) / selector->record_step + 1u)) return false;
+		               (records - selector->first_record - 1u) / selector->record_step + 1u)) return skeys(26);
 		keys.push_back(0u); // Every out-of-bounds indexed load returns zero.
 	} else {
 		ShaderBufferResource material;
 		if (!DecodeBufferDescriptor(material_value, material) || selector->stride < 4u ||
 		    !std::has_single_bit(selector->stride) || (selector->offset & 3u) != 0u)
-			return false;
+			return skeys(27);
 		// Empty selector bounds denote the complete U32 congruence class. SMEM
 		// adds its aligned immediate after the dynamic offset, without U32 wrap.
 		const auto domain_count = (uint64_t {1} << 32u) / selector->stride;
@@ -562,7 +566,7 @@ bool ResolveSelectorKeys(const ResourcePlan& program, const DescriptorSource::In
 		const auto count = std::min(domain_count,
 		    available < 4u ? 0u : (available - 4u) / selector->stride + 1u);
 		if (count > MaxIndirectDescriptorProbes ||
-		    !read_keys(material.Base48(), material.GetSize(), selector->offset, selector->stride, count)) return false;
+		    !read_keys(material.Base48(), material.GetSize(), selector->offset, selector->stride, count)) return skeys(28);
 		if (count < domain_count) keys.push_back(0u); // An out-of-bounds scalar read returns zero.
 	}
 	if (selector->byte_ranges.empty()) {
