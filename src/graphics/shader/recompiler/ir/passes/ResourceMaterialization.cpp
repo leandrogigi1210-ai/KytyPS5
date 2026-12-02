@@ -214,13 +214,20 @@ bool ReadTable(uint64_t base, uint64_t size, uint64_t offset,
 		return true;
 	}
 	if (base > AddressMask || offset > AddressMask - base) {
-		return false;
+		return SpecializationFail(fmt::format("table read bail=addr base={:#x} offset={:#x}",
+		                                      base, offset));
 	}
 	const auto address = base + offset;
 	const auto prefix = words.first(count);
-	return prefix.size_bytes() - 1u <= AddressMask - address &&
-	       runtime.read_specialization_memory != nullptr &&
-	       runtime.read_specialization_memory(runtime.userdata, address, prefix);
+	if (prefix.size_bytes() - 1u > AddressMask - address)
+		return SpecializationFail(fmt::format("table read bail=span address={:#x} bytes={}",
+		                                      address, prefix.size_bytes()));
+	if (runtime.read_specialization_memory == nullptr)
+		return SpecializationFail("table read bail=noreader");
+	if (!runtime.read_specialization_memory(runtime.userdata, address, prefix))
+		return SpecializationFail(fmt::format("table read bail=unreadable address={:#x} bytes={}",
+		                                      address, prefix.size_bytes()));
+	return true;
 }
 
 bool ReadScalarTable(uint64_t base, uint64_t size, uint64_t offset,
@@ -349,7 +356,10 @@ bool ResolveSelectorKeys(const ResourcePlan& program, const DescriptorSource::In
 		keys.resize(count);
 		if (count == 0u) return true;
 		if (step == 4u) {
-			return read_selector(base, size, first, keys);
+			if (read_selector(base, size, first, keys)) return true;
+			return SpecializationFail(fmt::format(
+			    "selector keys bail=29 read base={:#x} size={} first={:#x} count={} global={}",
+			    base, size, first, count, selector->global));
 		}
 		if (step < 4u) return skeys(1);
 		for (uint64_t copied = 0; copied < count;) {
@@ -565,8 +575,17 @@ bool ResolveSelectorKeys(const ResourcePlan& program, const DescriptorSource::In
 		    ? material.GetSize() - selector->offset : 0u;
 		const auto count = std::min(domain_count,
 		    available < 4u ? 0u : (available - 4u) / selector->stride + 1u);
-		if (count > MaxIndirectDescriptorProbes ||
-		    !read_keys(material.Base48(), material.GetSize(), selector->offset, selector->stride, count)) return skeys(28);
+		if (count > MaxIndirectDescriptorProbes)
+			return SpecializationFail(fmt::format(
+			    "selector keys bail=28a count={} cap={} stride={} offset={} size={}",
+			    count, MaxIndirectDescriptorProbes, selector->stride, selector->offset,
+			    material.GetSize()));
+		if (!read_keys(material.Base48(), material.GetSize(), selector->offset,
+		               selector->stride, count))
+			return SpecializationFail(fmt::format(
+			    "selector keys bail=28b base={:#x} size={} offset={} stride={} count={}",
+			    material.Base48(), material.GetSize(), selector->offset, selector->stride,
+			    count));
 		if (count < domain_count) keys.push_back(0u); // An out-of-bounds scalar read returns zero.
 	}
 	if (selector->byte_ranges.empty()) {
